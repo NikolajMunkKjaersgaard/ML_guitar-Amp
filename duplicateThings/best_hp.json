@@ -1,0 +1,16 @@
+{
+  "params": {
+    "lr": 0.018205555786732146,
+    "hidden": 48,
+    "seq_len": 256,
+    "weight_decay": 2.1517667249729845e-05
+  },
+  "search_esr": 0.04463794454932213,
+  "n_trials": 20,
+  "fixed": {
+    "sr": 44100,
+    "batch_size": 32,
+    "layers": 1,
+    "pre_emph": 0.85
+  }
+}
