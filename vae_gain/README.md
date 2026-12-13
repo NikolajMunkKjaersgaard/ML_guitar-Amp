@@ -7,6 +7,31 @@ Latest results: [Tuning and architecture experiments](#tuning-and-architecture-e
 (the best VAE now matches the hidden-48 baseline, and the baseline at hidden
 64 is still ahead).
 
+## Try it out
+
+```bash
+cd vae_gain
+pip install torch numpy scipy soundfile        # and optuna, for hpo.py
+python make_gain_dataset.py                    # the dataset from your DI, about 1.5 minutes
+python experiment.py --model vae --seed 0 --threads 2 --out runs/vae_h64_s0   # about 45 minutes
+# 20 s of the DI through the model at four knob settings, plus the virtual amp for A/B
+python render.py --run runs/vae_h64_s0 --input "../Data/ML Guitar_ Initial_Data.wav" \
+    --start 60 --seconds 20 --knob 0,0.3,0.7,1 --reference
+```
+
+`render.py` writes WAV files to `vae_gain/tryout/` and works on any DI file.
+`--sweep 0 1` turns the knob from 0 to 1 over the clip instead. For the VAE the
+knob value picks z by interpolating between the latents of the train gains (in
+`latent_knob.json`), so the encoder isn't needed. The input is normalised to a
+peak of 0.9 like the training DI; see `python render.py --help` for the level
+options. `--run pretrained/vae` works without training, but that is the first
+step 3 model, which is clearly weaker, most of all at gain 0.
+
+`experiment.py` also writes `runs/<name>/renders/`: `sweep_pred.wav` is the
+knob turned from 0 to 1 over the 26 s test clip (compare it with
+`Data/gain_dataset/sweep_target.wav`), and `test_pred_gain_0.30*.wav` and
+`test_pred_gain_0.70*.wav` are the two settings the model never trained on.
+
 ## Step 1: the multi-gain dataset
 
 We have no recordings of a real amp at several gain settings, so
