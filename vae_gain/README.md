@@ -3,6 +3,10 @@
 Goal: find out whether a VAE can learn the space of gain settings of an amp, so
 a control value can change the sound at inference time.
 
+Latest results: [Tuning and architecture experiments](#tuning-and-architecture-experiments)
+(the best VAE now matches the hidden-48 baseline, and the baseline at hidden
+64 is still ahead).
+
 ## Step 1: the multi-gain dataset
 
 We have no recordings of a real amp at several gain settings, so
@@ -161,3 +165,171 @@ What this says so far:
   encoding clips, because equal steps in z are not exactly equal steps in gain.
 - Both models were still improving at epoch 60, high gain is the hardest for
   both, and all numbers should drop with longer training.
+
+## Tuning and architecture experiments
+
+Everything here uses `experiment.py`, one script for the VAE and the baseline
+with the same batching, learning-rate schedule (one-cycle cosine) and
+evaluation, and `hpo.py` for the search. `experiment.py` replaces
+`train_vae.py` and `train_conditioned_gru.py` for new runs, and its defaults
+are now the tuned settings found below. ESR is the pre-emphasised test ESR as
+above, and "mean" is over the 9 train gains.
+
+```bash
+cd vae_gain
+# the VAE with the final settings (3 runs side by side with 2 threads each
+# took about 45 minutes on a MacBook CPU)
+python experiment.py --model vae --seed 0 --threads 2 --out runs/vae_h64_s0
+# the baseline (gain value as input) on the same budget
+python experiment.py --model gain --threads 2 --out runs/gain_h64
+# the hyperparameter search: 4 workers with 1 thread each, can be stopped and resumed
+python hpo.py --workers 4 --trials 27
+python hpo.py --summary
+```
+
+At this model size the CPU beats Metal (`mps` was about 4 times slower than
+the CPU on an M-series Mac), and several 1-thread or 2-thread runs side by
+side get more done than one run on all cores.
+
+### Hyperparameter search
+
+Optuna (TPE sampler, median pruning) over the learning rate, hidden size, KL
+weight β, latent size and reference clip length: 27 trials of 1,200 steps
+(12 epochs of 100), scored by the best mean validation ESR. 18 were pruned
+early. The five best:
+
+| Trial | Val ESR | lr | Hidden | β | Latent dims | Ref clip (samples) |
+|---|---|---|---|---|---|---|
+| 2 | 0.0655 | 3.3e-3 | 48 | 1.8e-5 | 1 | 4096 |
+| 8 | 0.0657 | 3.9e-3 | 48 | 2.4e-6 | 1 | 16384 |
+| 6 | 0.0679 | 3.1e-3 | 64 | 1.2e-6 | 1 | 4096 |
+| 10 | 0.0759 | 8.7e-3 | 32 | 4.3e-4 | 1 | 16384 |
+| 4 | 0.0981 | 5.4e-3 | 32 | 3.6e-6 | 2 | 8192 |
+
+- **A much smaller KL weight.** The top three use β of 2e-5 or less, 50 times
+  below the step 3 default of 1e-3.
+- **One latent dimension is enough.** The 2-D runs only ever used one direction
+  and learned more slowly.
+- **lr about 3e-3.** Above about 5e-3 most VAE trials were unstable, and
+  1.5e-3 and below learned too slowly. The NNGRU value of 8.5e-3 is fine for
+  the baseline but too high for the VAE.
+- **Short reference clips** (4096 samples, 0.09 s) work as well as 16384.
+- The search is noisy. Every run first sits on a plateau where the output is
+  close to the dry input (ESR around 0.6) and leaves it after a varying number
+  of epochs, so short-budget scores move a lot between seeds.
+
+### Architecture ideas and what came of them
+
+With the tuned settings the VAE trailed the baseline mostly at gains 0.9 and
+1.0, and the GRU only ever saw 512 samples at a time. These are the ideas I
+tried, each as an option of `experiment.py`:
+
+| Idea | Option | Result at 6,000 steps |
+|---|---|---|
+| Carry the GRU state over 8 consecutive chunks (truncated BPTT), so it learns from longer context, as it runs in the plugin | `--tbptt-chunks 8` | Better at gains 0.2 to 0.6, worse from 0.7 up. The first try blew up at epoch 15, which led to the guards below |
+| FiLM: a small MLP turns z into a scale and shift for the conv features and the GRU output | `--cond-mode concat+film` | No better |
+| FiLM and truncated BPTT together | both | Worse at high gain |
+| Wider GRU | `--hidden 64` | Best of the variants, by about the seed-to-seed spread (0.002) |
+| Two GRU layers | `--layers 2` | Worse at high gain, and slower |
+| Longer training sequences | `--seq-len 1024 --batch 16` | About the same |
+| A learned pre-gain exp(a·z + b) on the input audio, like the amp's own pre-gain stage | `--input-drive` | Baseline: same mean, better held-out gains. VAE: worse, and one of two seeds drifts on long streams |
+| Start the GRU state from z instead of zeros | `--h0-from-cond` | Implemented, not tested |
+
+New training guards, on by default: a step whose loss jumps above 5 times the
+recent average is skipped (`--spike-factor`), and if the validation ESR gets 3
+times worse than the best, training goes back to the best weights
+(`--recover-factor`). `--latent-bound` keeps the latent mean within a range
+(off by default).
+
+All runs below: 6,000 steps (60 epochs of 100), the tuned settings with
+hidden 48, seed 0 unless noted. "Held-out" is the mean of gains 0.3 and 0.7
+with z from reference clips. "z interpolated" gives 0.3 / 0.7 with z taken
+halfway between the neighbouring settings.
+
+| Run | Mean, train gains | Held-out | z interpolated | Gain 1.0 | Knob sweep |
+|---|---|---|---|---|---|
+| Tuned VAE | 0.0194 | 0.0091 | 0.0087 / 0.0099 | 0.0785 | 0.0170 |
+| Tuned VAE, seed 1 | 0.0216 | 0.0091 | 0.0076 / 0.0107 | 0.0940 | 0.0186 |
+| Truncated BPTT, 8 chunks | 0.0228 | 0.0165 | 0.0037 / 0.0166 | 0.0957 | 0.0197 |
+| FiLM | 0.0217 | 0.0103 | 0.0060 / 0.0157 | 0.0929 | 0.0198 |
+| FiLM and truncated BPTT | 0.0246 | 0.0084 | 0.0039 / 0.0119 | 0.1130 | 0.0193 |
+| Hidden 64 | **0.0183** | 0.0081 | 0.0053 / 0.0104 | **0.0741** | 0.0174 |
+| Two GRU layers | 0.0244 | 0.0083 | 0.0076 / 0.0102 | 0.1165 | 0.0189 |
+| Sequences of 1024, batch 16 | 0.0213 | **0.0077** | 0.0064 / 0.0094 | 0.0957 | **0.0166** |
+| Input drive | 0.0247 | 0.0098 | 0.0062 / 0.0131 | 0.0966 | 0.0231 |
+| Input drive, seed 1 | 0.0726 | 0.0479 | 0.0077 / 0.0895 | 0.2251 | 0.1451 |
+| Baseline (gain value) | 0.0184 | 0.0084 | | 0.0720 | 0.0175 |
+| Baseline with input drive | 0.0187 | 0.0070 | | 0.0763 | 0.0172 |
+
+The input drive learned a pre-gain range of only 11 to 16 dB (the real knob
+spans 46 dB), so the GRU still does most of the work.
+
+### Long runs (15,000 steps)
+
+The tuned settings trained for 150 epochs of 100 steps (the step 3 run had
+9,000 steps), with hidden 48 and 64, two seeds each for the VAE, and the
+baseline on the same budget. Test ESR:
+
+| Gain | Step 3 VAE | VAE h48 | VAE h48, seed 1 | VAE h64 | VAE h64, seed 1 | Baseline h48 | Baseline h64 |
+|---|---|---|---|---|---|---|---|
+| 0.00 | 0.0398 | 0.0084 | 0.0039 | 0.0036 | 0.0051 | 0.0049 | 0.0037 |
+| 0.10 | 0.0071 | 0.0078 | 0.0073 | 0.0057 | 0.0038 | 0.0048 | 0.0033 |
+| 0.20 | 0.0054 | 0.0054 | 0.0059 | 0.0037 | 0.0039 | 0.0041 | 0.0029 |
+| **0.30** (held out) | 0.0045 | 0.0043 | 0.0058 | 0.0038 | 0.0050 | 0.0036 | 0.0025 |
+| 0.40 | 0.0034 | 0.0037 | 0.0055 | 0.0031 | 0.0035 | 0.0031 | 0.0024 |
+| 0.50 | 0.0042 | 0.0039 | 0.0045 | 0.0037 | 0.0030 | 0.0032 | 0.0026 |
+| 0.60 | 0.0061 | 0.0048 | 0.0055 | 0.0049 | 0.0035 | 0.0038 | 0.0032 |
+| **0.70** (held out) | 0.0085 | 0.0071 | 0.0069 | 0.0073 | 0.0068 | 0.0053 | 0.0051 |
+| 0.80 | 0.0131 | 0.0135 | 0.0130 | 0.0120 | 0.0165 | 0.0095 | 0.0089 |
+| 0.90 | 0.0247 | 0.0254 | 0.0263 | 0.0199 | 0.0379 | 0.0193 | 0.0153 |
+| 1.00 | 0.0476 | 0.0491 | 0.0525 | 0.0345 | 0.0806 | 0.0385 | 0.0292 |
+| Mean, train gains | 0.0168 | 0.0135 | 0.0138 | **0.0101** | 0.0175 | 0.0101 | **0.0080** |
+| Mean, held-out gains | 0.0065 | 0.0057 | 0.0064 | 0.0055 | 0.0059 | 0.0045 | 0.0038 |
+| Held-out, z interpolated | 0.0066 / 0.0083 | 0.0054 / 0.0070 | 0.0067 / 0.0072 | 0.0048 / 0.0079 | 0.0042 / 0.0068 | | |
+| Knob sweep | 0.0134 | 0.0320 (see below) | 0.0136 | 0.0122 | 0.0145 | 0.0095 | 0.0086 |
+| Best val ESR | | 0.0105 | 0.0121 | 0.0077 | 0.0116 | 0.0095 | 0.0070 |
+
+The step 3 VAE is the first run above (2-D latent, β 1e-3, lr 5e-3). The
+VAE h48 seed 0 run used 1 cloud CPU thread, the others a MacBook CPU with 2
+threads each.
+
+### What this says
+
+- **The VAE finds the gain knob without labels, every time.** In all 15 VAE
+  runs in these tables the latent is ordered exactly like the gain (rank
+  correlation +1.0).
+- **The smaller KL weight and longer training fixed the step 3 problems.**
+  Mean test ESR went from 0.0168 to 0.0135 at the same size, and gain 0 from
+  0.040 to between 0.004 and 0.008.
+- **The best VAE matches the step 2 baseline.** Hidden 64, seed 0 reaches a
+  mean of 0.0101, the same as the hidden-48 baseline, and beats the
+  neighbour-average bar on both held-out gains, whether z comes from clips
+  (0.0038 and 0.0073 against 0.0055 and 0.0082) or is interpolated (0.0048
+  and 0.0079).
+- **The baseline still leads on the same budget** (0.0080 at hidden 64), and
+  nearly all of the gap is at gains 0.8 to 1.0, which dominate the mean for
+  every model.
+- **At high gain the seed matters more than any architecture change.** The
+  hidden-64 VAE gave 0.035 at gain 1.0 with seed 0 and 0.081 with seed 1. The
+  validation ESR picks the better seed (0.0077 against 0.0116) without
+  touching the test split, so training 2 or 3 seeds side by side and keeping
+  the best is the cheapest improvement. Of the architecture changes only the
+  wider GRU helped.
+- **More steps should still help.** Going from 6,000 to 15,000 steps took the
+  VAE from 0.0194 to 0.0135 at hidden 48 and from 0.0183 to 0.0101 at hidden
+  64 (seed 0 both times).
+- **Two things to watch before the plugin.** The VAE h48 seed 0 run puts out
+  a 1 s burst of spurious high-frequency output (likely self-oscillation) in
+  the knob sweep, while the knob passes 0.92 to 0.95 over near-silent input.
+  The last 2.6 s of the sweep, which contain the burst, hold 60% of its sweep
+  error (0.0127 without them), while the fixed settings 0.9 and 1.0 are clean
+  on the same passage, so the decoder can misbehave for z between the
+  training settings. And the input drive seed 1 model looked fine on the
+  0.25 s validation windows but drifts over a continuous 25 s pass (gain 1.0:
+  ESR 0.08 when restarted every 0.5 s, 0.23 in one pass). Validation sees
+  neither.
+
+Next steps that follow from this: train on targets rendered with a slowly
+moving knob, so the decoder sees z between the settings and z changing in
+time, as a plugin knob does; add a long continuous pass and a knob sweep to
+validation; and train a few seeds of the hidden-64 VAE for longer.
