@@ -8,13 +8,15 @@ the same batching, schedule and evaluation.
 --model vae   z comes from reference clips through the encoder (no labels)
 --model gain  the baseline: z is the gain value itself
 
-Main options (defaults in parentheses):
-  --hidden (48) --latent-dim (2) --lr (5e-3) --beta (1e-3) KL weight
-  --epochs (60) --steps (150) per epoch --schedule cosine|plateau (cosine)
+The defaults are the tuned settings from the README (hyperparameter search,
+then long training). Main options (defaults in parentheses):
+  --hidden (64) --latent-dim (1) --lr (3.26e-3) --beta (1.82e-5) KL weight
+  --epochs (150) --steps (100) per epoch --schedule cosine|plateau (cosine)
   --cond-mode concat|film|concat+film (concat)  how z enters the GRU
   --h0-from-cond        start the GRU state from z
+  --input-drive         learned pre-gain exp(a.z + b) on the input audio
   --tbptt-chunks (1)    >1 carries the GRU state over that many steps
-  --n-ref (2) --ref-len (16384) reference clips for the encoder
+  --n-ref (2) --ref-len (4096) reference clips for the encoder
   --threads             CPU threads for PyTorch
 
 hpo.py calls train() and final_evaluation() from here.
@@ -42,11 +44,13 @@ def get_parser():
     ap.add_argument("--data", default=DEFAULT_DATA)
     ap.add_argument("--out", default=None, help="default runs/<model>")
     ap.add_argument("--compare", default=None, help="results.json of a run to print next to this one")
-    ap.add_argument("--latent-dim", type=int, default=2)
-    ap.add_argument("--hidden", type=int, default=48)
+    ap.add_argument("--latent-dim", type=int, default=1)
+    ap.add_argument("--hidden", type=int, default=64)
     ap.add_argument("--layers", type=int, default=1)
     ap.add_argument("--cond-mode", default="concat", choices=["concat", "film", "concat+film"])
     ap.add_argument("--h0-from-cond", action="store_true")
+    ap.add_argument("--input-drive", action="store_true",
+                    help="multiply the input by a learned gain exp(a.z + b)")
     ap.add_argument("--enc-width", type=int, default=64)
     ap.add_argument("--latent-bound", type=float, default=0.0,
                     help="keep the latent mean within +-bound (0 = unbounded)")
@@ -59,15 +63,15 @@ def get_parser():
     ap.add_argument("--batch", type=int, default=32)
     ap.add_argument("--tbptt-chunks", type=int, default=1)
     ap.add_argument("--n-ref", type=int, default=2)
-    ap.add_argument("--ref-len", type=int, default=16384)
-    ap.add_argument("--beta", type=float, default=1e-3)
-    ap.add_argument("--kl-warmup", type=float, default=0.2,
+    ap.add_argument("--ref-len", type=int, default=4096)
+    ap.add_argument("--beta", type=float, default=1.82e-5)
+    ap.add_argument("--kl-warmup", type=float, default=0.25,
                     help="fraction of the epochs over which beta ramps up")
-    ap.add_argument("--lr", type=float, default=5e-3)
+    ap.add_argument("--lr", type=float, default=3.26e-3)
     ap.add_argument("--weight-decay", type=float, default=1.7e-6)
     ap.add_argument("--schedule", choices=["cosine", "plateau"], default="cosine")
-    ap.add_argument("--epochs", type=int, default=60)
-    ap.add_argument("--steps", type=int, default=150)
+    ap.add_argument("--epochs", type=int, default=150)
+    ap.add_argument("--steps", type=int, default=100)
     ap.add_argument("--patience", type=int, default=0, help="early stop after N bad epochs (0 = off)")
     ap.add_argument("--val-clips", type=int, default=8)
     ap.add_argument("--eval-seconds", type=float, default=None)
@@ -89,7 +93,8 @@ def finish_args(args):
 def build(args, device):
     cond_dim = args.latent_dim if args.model == "vae" else 1
     dec = ConditionedGRU(hidden=args.hidden, cond_dim=cond_dim, layers=args.layers,
-                         cond_mode=args.cond_mode, h0_from_cond=args.h0_from_cond).to(device)
+                         cond_mode=args.cond_mode, h0_from_cond=args.h0_from_cond,
+                         input_drive=getattr(args, "input_drive", False)).to(device)
     enc = RefEncoder(latent_dim=args.latent_dim, width=args.enc_width,
                      bound=getattr(args, "latent_bound", 0.0)).to(device) \
         if args.model == "vae" else None

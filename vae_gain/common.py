@@ -34,13 +34,21 @@ class ConditionedGRU(nn.Module):
       "concat+film"  both
     h0_from_cond starts the GRU state from a learned function of cond instead
     of zeros.
+    input_drive multiplies the audio by exp(a . cond + b) before the conv, a
+    learned pre-gain set by cond. The amp's knob is a pre-gain of -6 to +40 dB,
+    and a gain that is exponential in cond is hard to build from additive
+    inputs or a FiLM scale (Adam moves a weight by about lr per step), while
+    here a and b only need to reach a few units. a and b start at 0, so the
+    model starts as without it. The residual still adds the undriven input.
+    (Tried in round 3 of the README: it did not help the VAE.)
 
     The conv pads on the left only (causal), so running block by block, as a
     plugin does, gives exactly the same output as one long pass.
     """
 
     def __init__(self, hidden=48, cond_dim=1, kernel_size=3, layers=1,
-                 cond_mode="concat", h0_from_cond=False, film_hidden=64):
+                 cond_mode="concat", h0_from_cond=False, film_hidden=64,
+                 input_drive=False):
         super().__init__()
         assert cond_mode in ("concat", "film", "concat+film")
         self.cond_dim = cond_dim
@@ -58,6 +66,10 @@ class ConditionedGRU(nn.Module):
             nn.init.zeros_(self.film[-1].weight)        # start as "no modulation"
             nn.init.zeros_(self.film[-1].bias)
         self.h0 = nn.Linear(cond_dim, layers * hidden) if h0_from_cond else None
+        self.drive = nn.Linear(cond_dim, 1) if input_drive else None
+        if self.drive is not None:
+            nn.init.zeros_(self.drive.weight)
+            nn.init.zeros_(self.drive.bias)
 
     def initial_state(self, cond, batch, device, dtype):
         if self.h0 is None:
@@ -83,7 +95,10 @@ class ConditionedGRU(nn.Module):
             r = reset.to(x.device)
             h = torch.where(r[None, :, None], h0, h)
             ctx = torch.where(r[:, None, None], ctx0, ctx)
-        inp = torch.cat([x, cond_t], dim=-1) if self.concat else x
+        x_in = x
+        if self.drive is not None:                  # log gain, clamped to about +-52 dB
+            x_in = x * torch.exp(self.drive(cond_t).clamp(-6.0, 6.0))
+        inp = torch.cat([x_in, cond_t], dim=-1) if self.concat else x_in
         inp = inp.transpose(1, 2)                                       # (B, ch, T)
         k = self.kernel_size - 1
         if k > 0:
