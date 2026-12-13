@@ -74,3 +74,48 @@ gain-related differences we want to measure.
 The last column is the bar for the held-out gains: simply averaging the two
 neighbouring outputs already gets ESR 0.0055 at gain 0.3 and 0.0082 at 0.7, so
 a model only shows it has learned the knob if it beats that.
+
+## Step 2: conditioned GRU baseline
+
+```bash
+cd vae_gain
+python train_conditioned_gru.py            # about 20 minutes on 4 CPU cores
+python train_conditioned_gru.py --quick    # 2 tiny epochs, to check it runs
+```
+
+Your NNGRU (conv, GRU, linear, residual) with the known gain value as an extra
+input channel, using the best NNGRU hyperparameters (hidden 48, seq_len 512,
+lr 0.0085, batch 32). It trains on the 9 train gains with an ESR that weights
+every gain equally (otherwise the loud high-gain targets dominate). It writes
+`runs/conditioned_gru/`: `model.pt`, `results.json` with val and test ESR per
+gain, and test renders for gains 0, 0.3, 0.7 and 1 plus the knob sweep.
+
+One change from NNGRU: the input conv pads on the left only, so the model is
+fully causal and block-by-block streaming (as in JUCE) gives exactly the same
+output as one long pass.
+
+## Step 3: VAE
+
+```bash
+cd vae_gain
+python train_vae.py                        # same budget as step 2
+python train_vae.py --latent-dim 1 --beta 3e-3
+```
+
+- **Encoder** (`RefEncoder`): reads two short reference clips (DI plus amp
+  output, 0.37 s each) taken at the same setting but from *other moments* than
+  the segment being learned, so the only thing they can pass on is the amp
+  setting. Outputs the mean and variance of a small latent z (2 numbers by
+  default).
+- **Decoder**: the step 2 GRU, conditioned on z instead of the gain value.
+- **Loss**: the same balanced ESR plus beta times the KL term (warmed up over
+  10 epochs), which keeps the latent space smooth. Gain labels are not used
+  for training unless you pass `--supervise`, which ties z[0] to the gain.
+
+After training it checks what the latent learned, using the labels only for
+evaluation: the latent of every gain (including the held-out ones), whether
+the main latent axis is ordered like the gain, the test ESR with z taken from
+reference clips, the test ESR on held-out gains with z interpolated between
+neighbouring settings (the "knob" case), and the knob sweep. If step 2 has been
+run, its numbers are printed alongside. `latent_knob.json` maps a knob value
+in [0, 1] to z, so the encoder can be dropped at inference.
